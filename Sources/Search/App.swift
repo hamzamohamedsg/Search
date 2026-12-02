@@ -1680,6 +1680,8 @@ struct ContentView: View {
             // and a key typed while this window's field is on its way be held
             // for it.
             if event.window is LauncherPanel { return event }
+            // A key an extension's debugger made, the page left unused.
+            if #available(macOS 15.4, *), ExtensionDebugger.sentBack(event) { return nil }
             guard mine(event) else { return event }
             guard event.type == .keyDown else {
                 // ⌃ with the tab numbers on it (Settings › Spaces & Pins) is

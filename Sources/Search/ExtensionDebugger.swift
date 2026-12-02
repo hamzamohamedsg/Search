@@ -17,10 +17,14 @@ import WebKit
 // command it doesn't know. Console and network events are told back once
 // Runtime or Network is enabled (see Events, below).
 //
-// Only a tab the extension sees, with an http(s), file or blank page, and
-// never a private one: as in Chrome, where the debugger stays out of
-// incognito and of the browser's own pages. The extension must have asked
-// for "debugger" (gates, ExtensionShims.swift).
+// Only a tab the extension sees and attached to first, with an http(s) page
+// it is let onto (its Site access) or a blank one, read from the web view as
+// it is now; never a file, never a private tab: as in Chrome, where the
+// debugger stays out of incognito and of the browser's own pages. The
+// extension must have asked for "debugger" (gates, ExtensionShims.swift),
+// and you must have said yes to it, when it was added or, for one added
+// before Search asked, at its first attach (Extensions.allowsDebugger).
+// While it holds a tab the pill says so, with Cancel (RecordingIndicator).
 
 @available(macOS 15.4, *)
 @MainActor
@@ -30,17 +34,44 @@ enum ExtensionDebugger {
         init(_ message: String) { errorDescription = message }
     }
 
-    /// Whether the debugger may hold this tab.
-    static func check(_ tab: Tab) throws {
+    /// Whether the debugger may hold this tab now: the page its web view
+    /// shows, not the address kept for the tab.
+    static func check(_ tab: Tab, _ context: WKWebExtensionContext) throws {
         if tab.shy { throw Failed("Cannot access a private tab") }
-        let scheme = tab.address?.scheme?.lowercased() ?? "about"
-        guard ["http", "https", "file", "about"].contains(scheme) else {
-            throw Failed("Cannot access contents of url \"\(tab.address?.absoluteString ?? "")\". Extension manifest must request permission to access this host.")
+        let url = tab.built?.url ?? tab.address
+        guard reachable(url, access: { context.hasAccess(to: $0) }) else {
+            throw Failed("Cannot access contents of url \"\(url?.absoluteString ?? "")\". Extension manifest must request permission to access this host.")
         }
     }
 
-    static func send(_ method: String, _ params: [String: Any], to tab: Tab, in browser: Browser?, from extensionID: String) async throws -> Any {
-        try check(tab)
+    /// A blank page, or an http(s) one the extension is let onto. Files on
+    /// this Mac never: no extension reaches them in Search.
+    nonisolated static func reachable(_ url: URL?, access: (URL) -> Bool) -> Bool {
+        guard let url, url.absoluteString != "about:blank" else { return true }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+        return access(url)
+    }
+
+    /// The tabs each extension attached to: a command needs one, as in Chrome.
+    private static var attached: [String: Set<Tab.ID>] = [:]
+    /// The pill's line for an extension's debugger.
+    static let linePrefix = "debugger."
+
+    static func attach(_ tab: Tab, context: WKWebExtensionContext, owner: Extensions) async throws -> String {
+        try check(tab, context)
+        guard await owner.allowsDebugger(context) else { throw Failed("Debugging this tab was not allowed") }
+        // Asking can take a while, and the page may have moved on.
+        try check(tab, context)
+        attached[context.uniqueIdentifier, default: []].insert(tab.id)
+        show()
+        // The tab's name for the events told on the shim's port.
+        return tab.id.uuidString
+    }
+
+    static func send(_ method: String, _ params: [String: Any], to tab: Tab, in browser: Browser?, context: WKWebExtensionContext) async throws -> Any {
+        let extensionID = context.uniqueIdentifier
+        guard attached[extensionID]?.contains(tab.id) == true else { throw Failed("Debugger is not attached to the tab.") }
+        try check(tab, context)
         // A tab in the background has no window, so no size and no paint:
         // it waits in the room off every screen until its tab is picked, as
         // Chrome keeps drawing a background tab for its debugger.
@@ -144,20 +175,68 @@ enum ExtensionDebugger {
         if on { web.evaluateJavaScript(source, in: nil, in: .page) }
     }
 
-    static func detach(_ tab: Tab, for extensionID: String) { turn(nil, on: false, tab, for: extensionID) }
+    static func detach(_ tab: Tab, for extensionID: String) {
+        turn(nil, on: false, tab, for: extensionID)
+        attached[extensionID]?.remove(tab.id)
+        if attached[extensionID]?.isEmpty == true { attached[extensionID] = nil }
+        show()
+    }
+
+    /// Cancel on the pill: every tab the extension holds is let go, and its
+    /// pages hear onDetach with "canceled_by_user". False for a line that
+    /// isn't a debugger's.
+    static func cancel(line id: String) -> Bool {
+        guard id.hasPrefix(linePrefix) else { return false }
+        let extensionID = String(id.dropFirst(linePrefix.count))
+        for tabID in attached[extensionID] ?? [] {
+            ExtensionWatch.tellDebugger(extensionID, ["tab": tabID.uuidString, "detach": "canceled_by_user"])
+        }
+        forget(extensionID)
+        return true
+    }
+
+    /// Every tab it holds let go: cancelled, or the extension disabled or
+    /// removed (Extensions.unload).
+    static func forget(_ extensionID: String) {
+        for tab in watches.filter({ $0.on[extensionID] != nil }).compactMap(\.tab) { turn(nil, on: false, tab, for: extensionID) }
+        attached[extensionID] = nil
+        show()
+    }
+
+    /// A tab closed: no debugger holds it any more.
+    static func closed(_ tabID: Tab.ID) {
+        guard attached.values.contains(where: { $0.contains(tabID) }) else { return }
+        for id in attached.keys { attached[id]?.remove(tabID) }
+        attached = attached.filter { !$0.value.isEmpty }
+        show()
+    }
+
+    /// The pill: a line per extension holding tabs, with Cancel.
+    private static func show() {
+        RecordingIndicator.shared.debugging(attached.keys.sorted().map { id in
+            let count = attached[id]?.count ?? 0
+            return RecordingLine(id: linePrefix + id, name: Browser.extensionName(id),
+                                 what: count == 1 ? "is debugging a tab" : "is debugging \(count) tabs", stopTitle: "Cancel")
+        })
+    }
 
     /// The tab's next documents' recorder, while anyone listens to it.
     static func scripts(for tab: Tab) -> [WKUserScript] {
         guard !watches.isEmpty, let source = script(watches.first(where: { $0.tab === tab })?.domains ?? []) else { return [] }
-        return [Armed.script(source, .atDocumentStart, mainFrameOnly: false, in: .page)]
+        return [Armed.script(source, .atDocumentStart, mainFrameOnly: true, in: .page)]
     }
 
+    /// Only the tab's own page is told of: what a frame inside it posts is
+    /// dropped, as is all of it once the page is one the extension can't
+    /// reach.
     private static func heard(_ message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any], let method = body["method"] as? String, told.contains(method),
+        guard message.frameInfo.isMainFrame,
+              let body = message.body as? [String: Any], let method = body["method"] as? String, told.contains(method),
               let params = body["params"] as? [String: Any], let web = message.webView,
               let watch = watches.first(where: { $0.tab?.built === web }), let tab = watch.tab else { return }
         let domain = String(method.prefix { $0 != "." })
         for (id, domains) in watch.on where domains.contains(domain) {
+            guard let context = Extensions.shared.contexts[id], (try? check(tab, context)) != nil else { continue }
             ExtensionWatch.tellDebugger(id, ["tab": tab.id.uuidString, "method": method, "params": params])
         }
     }
@@ -578,15 +657,62 @@ enum ExtensionDebugger {
                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                            context: nil, characters: typed, charactersIgnoringModifiers: bare.lowercased(),
                                            isARepeat: p["autoRepeat"] as? Bool ?? false, keyCode: code) else { throw Failed("Could not make the key") }
+        // To the page only, ⌘ or not: never performKeyEquivalent, which
+        // would offer it to Search's menus, and one the page leaves unused
+        // is kept from them as WebKit sends it back (gate).
         if kind == "keyUp" { web.keyUp(with: event); return }
-        if modifiers.contains(.command) { _ = web.performKeyEquivalent(with: event) } else { web.keyDown(with: event) }
+        gate()
+        made = made.suffix(15) + [event]
+        web.keyDown(with: event)
         // Chrome's editing commands (selectAll, copy, paste…), which a key
-        // made up by an extension doesn't trigger by itself on a Mac.
+        // made up by an extension doesn't trigger by itself on a Mac. Only
+        // those named in `editing`.
         for command in p["commands"] as? [String] ?? [] {
-            let selector = NSSelectorFromString(command + ":")
-            if web.responds(to: selector) { web.perform(selector, with: nil) }
+            if let selector = editing[command], web.responds(to: selector) { web.perform(selector, with: nil) }
         }
     }
+
+    /// Keys made here. WebKit sends one the page leaves unused back through
+    /// the app (see PageView.keyDown), where Search's shortcuts and menus
+    /// would take it — a made-up ⌘W closed the tab. The gate drops it there.
+    private static var made: [NSEvent] = []
+    private static var gated: Any?
+    private static func gate() {
+        guard gated == nil else { return }
+        gated = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { sentBack(event) ? nil : event }
+        }
+    }
+
+    /// A key made here, sent back unused: no shortcut's, no menu's. The
+    /// windows' own key monitors ask first (ContentView.watchKeys,
+    /// LittleWindow.handle), as their order among monitors isn't known.
+    static func sentBack(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, let index = made.firstIndex(where: { $0 === event }) else { return false }
+        made.remove(at: index)
+        return true
+    }
+
+    /// Chrome's editing commands an extension may send with a key, each the
+    /// AppKit action of the same name: a fixed list, never an action made
+    /// from whatever it sends.
+    static let editing: [String: Selector] = Dictionary(uniqueKeysWithValues: [
+        "selectAll", "copy", "cut", "paste", "pasteAndMatchStyle", "undo", "redo", "delete",
+        "deleteBackward", "deleteForward", "deleteWordBackward", "deleteWordForward",
+        "deleteToBeginningOfLine", "deleteToEndOfLine", "deleteToBeginningOfParagraph", "deleteToEndOfParagraph",
+        "insertNewline", "insertTab", "insertBacktab", "insertParagraphSeparator", "insertLineBreak", "transpose",
+        "moveLeft", "moveRight", "moveUp", "moveDown", "moveWordLeft", "moveWordRight", "moveBackward", "moveForward",
+        "moveToBeginningOfLine", "moveToEndOfLine", "moveToBeginningOfParagraph", "moveToEndOfParagraph",
+        "moveToBeginningOfDocument", "moveToEndOfDocument", "moveParagraphBackwardAndModifySelection", "moveParagraphForwardAndModifySelection",
+        "moveLeftAndModifySelection", "moveRightAndModifySelection", "moveUpAndModifySelection", "moveDownAndModifySelection",
+        "moveWordLeftAndModifySelection", "moveWordRightAndModifySelection", "moveBackwardAndModifySelection", "moveForwardAndModifySelection",
+        "moveToBeginningOfLineAndModifySelection", "moveToEndOfLineAndModifySelection",
+        "moveToBeginningOfParagraphAndModifySelection", "moveToEndOfParagraphAndModifySelection",
+        "moveToBeginningOfDocumentAndModifySelection", "moveToEndOfDocumentAndModifySelection",
+        "pageUp", "pageDown", "pageUpAndModifySelection", "pageDownAndModifySelection",
+        "scrollPageUp", "scrollPageDown", "scrollToBeginningOfDocument", "scrollToEndOfDocument",
+        "selectWord", "selectLine", "selectParagraph",
+    ].map { ($0, Selector($0 + ":")) })
 
     private static func insert(_ web: WKWebView, _ text: String) throws {
         guard !text.isEmpty else { return }

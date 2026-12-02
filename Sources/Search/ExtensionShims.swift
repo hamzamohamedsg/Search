@@ -3407,7 +3407,17 @@ enum ExtensionShims {
         // come with (ExtensionDebugger's Events).
         const attached = new Map();
         const onEvent = event();
+        const onDetach = event();
         const line = watching("search.debugger", () => ({ listen: true, worker }), (m) => {
+          // Cancel on Search's "is debugging" pill: let go, as Chrome's bar does.
+          if (typeof m.detach === "string") {
+            for (const [tabId, name] of attached) if (name === m.tab) {
+              attached.delete(tabId);
+              for (const f of onDetach.listeners) try { f({ tabId }, m.detach); } catch (e) {}
+            }
+            if (!attached.size) line.stop();
+            return;
+          }
           if (typeof m.method !== "string") return;
           for (const [tabId, name] of attached) if (name === m.tab)
             for (const f of onEvent.listeners) try { f({ tabId }, m.method, m.params || {}); } catch (e) { setTimeout(() => { throw e; }); }
@@ -3423,7 +3433,6 @@ enum ExtensionShims {
           return target.tabId;
         };
         const place = async (id) => placeOf(await chrome.tabs.get(id), await frames());
-        const onDetach = event();
         put2("debugger", {
           attach: promised(async (target) => {
             const id = tabOf(target);
@@ -6828,12 +6837,11 @@ enum ExtensionShims {
         // MARK: debugger (ExtensionDebugger.swift)
         case "debugger.attach", "debugger.detach", "debugger.sendCommand":
             guard let tab = located(first, context: context, owner: owner) else { throw Unsupported(what: "No tab with given id") }
-            // The tab's name for the events told on the shim's port.
-            if api == "debugger.attach" { try ExtensionDebugger.check(tab); return tab.id.uuidString }
+            if api == "debugger.attach" { return try await ExtensionDebugger.attach(tab, context: context, owner: owner) }
             if api == "debugger.detach" { ExtensionDebugger.detach(tab, for: context.uniqueIdentifier); return nil }
             let method = args.count > 1 ? args[1] as? String ?? "" : ""
             let params = args.count > 2 ? args[2] as? [String: Any] ?? [:] : [:]
-            return try await ExtensionDebugger.send(method, params, to: tab, in: owner.browser(of: tab), from: context.uniqueIdentifier)
+            return try await ExtensionDebugger.send(method, params, to: tab, in: owner.browser(of: tab), context: context)
 
         // MARK: search
         case "search.query":

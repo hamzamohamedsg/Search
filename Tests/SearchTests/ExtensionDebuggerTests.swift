@@ -23,6 +23,25 @@ final class ExtensionDebuggerTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("try { new Function(source); 'ok' } catch (e) { String(e) }")?.toString(), "ok")
     }
 
+    /// Blank pages and the sites it may reach; never a file or another scheme.
+    func testReachesOnlyBlankAndAllowedWebPages() {
+        let yes: (URL) -> Bool = { _ in true }, no: (URL) -> Bool = { _ in false }
+        XCTAssertTrue(ExtensionDebugger.reachable(nil, access: no))
+        XCTAssertTrue(ExtensionDebugger.reachable(URL(string: "about:blank"), access: no))
+        XCTAssertTrue(ExtensionDebugger.reachable(URL(string: "https://example.com/"), access: yes))
+        XCTAssertFalse(ExtensionDebugger.reachable(URL(string: "https://example.com/"), access: no))
+        XCTAssertFalse(ExtensionDebugger.reachable(URL(string: "file:///Users/me/notes.txt"), access: yes))
+        XCTAssertFalse(ExtensionDebugger.reachable(URL(string: "about:settings"), access: yes))
+        XCTAssertFalse(ExtensionDebugger.reachable(URL(string: "chrome-extension://abc/page.html"), access: yes))
+    }
+
+    /// Editing commands come from a fixed list, never from what was sent.
+    @MainActor func testEditingCommandsAreAFixedList() {
+        XCTAssertEqual(ExtensionDebugger.editing["selectAll"], #selector(NSResponder.selectAll(_:)))
+        XCTAssertNil(ExtensionDebugger.editing["terminate"])
+        XCTAssertNil(ExtensionDebugger.editing["performClose"])
+    }
+
     func testStatementEndsSkipBracketsStringsAndComments() {
         let code = "const a = [1;2]; // x;y\nconst s = \"p;q\"; a.length"
         let tails = ExtensionDebugger.ends(code).map { String(code[$0...]) }

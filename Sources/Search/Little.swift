@@ -261,6 +261,7 @@ final class LittleWindow: NSObject, NSWindowDelegate {
     /// A key press on the app, before its window has it: nil when a small
     /// window took it.
     static func handle(_ event: NSEvent) -> NSEvent? {
+        if #available(macOS 15.4, *), ExtensionDebugger.sentBack(event) { return nil }
         guard let little = owning(event.window) else { return event }
         if little.pageFirst(event) { return event }
         if little.take(event) { return nil }

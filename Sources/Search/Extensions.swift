@@ -462,6 +462,7 @@ final class Extensions: NSObject, ObservableObject {
             adapters[id] = nil
             watching[id] = nil
             leftSite(id, to: nil)
+            if #available(macOS 15.4, *) { ExtensionDebugger.closed(id) }
         }
         if let window = windows.removeValue(forKey: key) { controller.didCloseWindow(window) }
         ExtensionWatch.groups.changed()
@@ -509,6 +510,7 @@ final class Extensions: NSObject, ObservableObject {
             adapters[id] = nil
             watching[id] = nil
             leftSite(id, to: nil)
+            if #available(macOS 15.4, *) { ExtensionDebugger.closed(id) }
         }
         for tab in now where !order.contains(tab.id) {
             // Kept from a peek or a small window: extensions hear of it as a
@@ -787,6 +789,8 @@ final class Extensions: NSObject, ObservableObject {
         // All paths retire the same endpoint: recovery, reload, disable and
         // remove. Complete observers before their views are closed, too.
         if unloaded { ExtensionWorkerRecovery.shared.restarted(id, replacingContext: replacingContext) }
+        // Disabled or removed: no tab stays held, and the pill says so.
+        if #available(macOS 15.4, *) { ExtensionDebugger.forget(id) }
         if replacingContext || !unloaded { ExtensionWorkerRecovery.shared.unregister(id) }
         // A reused context keeps native ports' weak context reference alive.
         // Retire only this extension's host/socket resources explicitly, rather
@@ -1800,6 +1804,7 @@ final class Extensions: NSObject, ObservableObject {
         ("readingList", "Read and change your reading list"), ("downloads.open", "Open files it downloads"),
         ("desktopCapture", "Record your screen or a window, when you choose what to share"),
         ("tabCapture", "Record a tab, when you ask it to"),
+        ("debugger", "Debug your tabs: read and change everything on them, and click and type there"),
     ]
 
     /// What an extension wants, in words.
@@ -1843,6 +1848,30 @@ final class Extensions: NSObject, ObservableObject {
             icon: icon, yes: "Add Extension", no: "Cancel", updating: updating
         )
     }
+
+    /// chrome.debugger: yes when it was allowed as it was added or updated
+    /// (grants, "search:debugger"); one added before Search named it is
+    /// asked once, before its first attach, and a yes is kept as if it had
+    /// been. A no stands until Search quits.
+    func allowsDebugger(_ context: WKWebExtensionContext) async -> Bool {
+        let id = context.uniqueIdentifier
+        guard let item = installed.first(where: { $0.id == id }), !debuggerRefused.contains(id) else { return false }
+        if item.permissions.contains("search:debugger") { return true }
+        let name = context.webExtension.displayName ?? "An extension"
+        guard await ask("wants to debug your tabs",
+                        detail: "\(name) will be able to read and change everything on a tab it debugs, and click and type there. Search shows when it does, with Cancel.",
+                        context: context) else {
+            debuggerRefused.insert(id)
+            return false
+        }
+        guard let index = installed.firstIndex(where: { $0.id == id }) else { return false }
+        if !installed[index].permissions.contains("search:debugger") {
+            installed[index].permissions = (installed[index].permissions + ["search:debugger"]).sorted()
+            save()
+        }
+        return true
+    }
+    private var debuggerRefused: Set<String> = []
 
     /// An extension asking, through permissions.request, for one of the
     /// permissions Search answers itself.

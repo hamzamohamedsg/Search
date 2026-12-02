@@ -25,6 +25,8 @@ struct RecordingLine: Identifiable, Equatable {
     /// A website sharing its screen: its line can be closed with ✕. An
     /// extension's recording can't be, so it is never out of sight.
     var dismissible = false
+    /// The button that ends it: "Cancel" for a debugger, as in Chrome's bar.
+    var stopTitle = "Stop"
 }
 
 @MainActor
@@ -50,6 +52,8 @@ final class RecordingIndicator: ObservableObject {
     /// there are any, or a page is lent to the pill; gone when there are
     /// none. A tab whose page is among them wears a mark in the row.
     func update(_ lines: [RecordingLine], pages: [WKWebView] = []) {
+        recorded = lines
+        let lines = recorded + debugged
         if self.lines != lines { self.lines = lines }
         let kept = dismissed.filter { id, what in lines.contains { $0.id == id && $0.what == what } }
         if kept != dismissed { dismissed = kept }
@@ -60,6 +64,19 @@ final class RecordingIndicator: ObservableObject {
                 if tab.recording != now { tab.recording = now }
             }
         }
+        settle()
+    }
+
+    /// What ExtensionCapture last said, and the extensions' debuggers that
+    /// hold a tab (ExtensionDebugger): the pill shows both.
+    private var recorded: [RecordingLine] = []
+    private var debugged: [RecordingLine] = []
+
+    /// The debuggers holding tabs now, each line with its Cancel.
+    func debugging(_ lines: [RecordingLine]) {
+        debugged = lines
+        let all = recorded + debugged
+        if self.lines != all { self.lines = all }
         settle()
     }
 
@@ -74,7 +91,10 @@ final class RecordingIndicator: ObservableObject {
     }
 
     /// A line's Stop.
-    func stop(_ id: String) { onStop?(id) }
+    func stop(_ id: String) {
+        if #available(macOS 15.4, *), ExtensionDebugger.cancel(line: id) { return }
+        onStop?(id)
+    }
 
     // MARK: - lending an offscreen page (phase 2)
 
@@ -212,7 +232,7 @@ struct PillView: View {
                         .fixedSize()
                     Spacer(minLength: 12)
                     Button { indicator.stop(line.id) } label: {
-                        Text("Stop")
+                        Text(line.stopTitle)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Palette.ground)
                             .padding(.horizontal, 11)
@@ -220,7 +240,7 @@ struct PillView: View {
                             .background(Palette.ink, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Stop \(line.name)")
+                    .accessibilityLabel("\(line.stopTitle) \(line.name)")
                     if line.dismissible {
                         Button { indicator.dismiss(line.id) } label: {
                             Image(systemName: "xmark")
